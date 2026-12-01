@@ -1,48 +1,37 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cellguard.local/schemas/fault_event_v1.schema.json",
+  "title": "CellGuard fault event v1",
+  "description": "Gateway contract (api-gateway/schemas/fault_event_v1.schema.json) is authoritative: its required fields and enums are copied unchanged. The optional properties below are what the edge (edge/cellguard_edge.py fault_event) and the collector (cg_collector/events.py) add; the gateway accepts them (additionalProperties: true).",
   "type": "object",
   "required": [
     "schema_version",
-    "source",
-    "run_id",
-    "scenario_id",
     "event_id",
+    "device_id",
+    "run_id",
+    "occurred_at",
     "event_type",
-    "fault_type",
-    "cell_id",
-    "timestamp_utc",
-    "t_sim_s",
-    "requested_value",
-    "commanded_value",
-    "applied_value",
-    "duration_s",
-    "physical_fault_verified",
-    "scenario_domain",
-    "evidence"
+    "fault_type"
   ],
   "properties": {
     "schema_version": {
       "const": "fault_event_v1"
     },
-    "source": {
-      "enum": [
-        "synthetic",
-        "measured_normal",
-        "measured_fault_injection"
-      ]
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "device_id": {
+      "type": "string",
+      "minLength": 1
     },
     "run_id": {
       "type": "string",
       "minLength": 1
     },
-    "scenario_id": {
+    "occurred_at": {
       "type": "string",
-      "minLength": 1
-    },
-    "event_id": {
-      "type": "string",
-      "minLength": 1
+      "format": "date-time"
     },
     "event_type": {
       "enum": [
@@ -76,6 +65,21 @@
       "minimum": 1,
       "maximum": 4
     },
+    "details": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "source": {
+      "enum": [
+        "synthetic",
+        "measured_normal",
+        "measured_fault_injection"
+      ]
+    },
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1
+    },
     "timestamp_utc": {
       "type": "string",
       "format": "date-time"
@@ -107,6 +111,25 @@
     },
     "evidence": {
       "type": "object"
+    },
+    "message_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "edge_version": {
+      "type": "string"
+    },
+    "firmware_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "hardware_revision": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": true,
