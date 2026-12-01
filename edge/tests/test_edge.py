@@ -23,7 +23,7 @@ FIX = Path(__file__).resolve().parent / "fixtures"
 
 def make_edge(tmp_path, **cfg):
     c = dict(ce.DEFAULT_CONFIG, data_dir=str(tmp_path / "data"), models_dir=str(tmp_path / "models"),
-             mlops_url="", mqtt_secrets=str(tmp_path / "none.env"), **cfg)
+             gateway_url="", mqtt_secrets=str(tmp_path / "none.env"), **cfg)
     e = ce.Edge(c, passive=False)
     e.early = None                       # device already registered: publish straight away
     return e
@@ -33,6 +33,11 @@ def sent(edge, topic_kind):
     edge.outbox.flush()
     rows = edge.outbox.fetch(0, 10_000)
     return [json.loads(p) for _, t, p in rows if t.endswith("/" + topic_kind)]
+
+
+def faults(edge):
+    """fault_event_v1 only (the events topic also carries ai_prediction_v1)."""
+    return [x for x in sent(edge, "events") if x["schema_version"] == "fault_event_v1"]
 
 
 def test_set_mode_pause_resume(tmp_path):
@@ -82,7 +87,7 @@ def test_ai_event_matched_to_injection_and_deduplicated(tmp_path):
                     "score": 9.0, "score_v": 1.0, "score_t": 8.0, "version": "v1"})
     diags = [d for d in sent(e, "diagnostics") if d["kind"] == "AI_DETECTION"]
     assert [d["details"]["match"] for d in diags] == ["injected", "injected", "none"]
-    ev = sent(e, "events")
+    ev = faults(e)
     assert [(x["event_type"], x["fault_type"], x["cell_id"]) for x in ev] == \
         [("OBSERVABLE", "LEAK", 3), ("OBSERVABLE", "HEAT", 1)]
     assert ev[0]["details"]["match"] == "injected" and ev[1]["details"]["match"] == "none"
@@ -104,7 +109,10 @@ def test_anomaly_is_diagnostic_only(tmp_path):
     e._on_ai_event({"model": "residual", "event": "detected", "cell": 4, "fault_type": "ANOMALY",
                     "score": 8.0, "score_v": 8.0, "score_t": 0.0})
     assert [d["kind"] for d in sent(e, "diagnostics")] == ["AI_DETECTION"]
-    assert sent(e, "events") == []
+    assert faults(e) == []
+    pred, = sent(e, "events")                       # the ai_prediction_v1 still goes out, fault type null
+    assert pred["schema_version"] == "ai_prediction_v1" and pred["predicted_fault_type"] is None
+    assert pred["fault_label"] == "ANOMALY" and pred["is_anomaly"] is True
 
 
 def test_score_episode():
@@ -270,7 +278,7 @@ def test_demo_ai_detection_trips_and_reports(tmp_path):
     assert cut["fault_type"] == "HEAT" and cut["cell"] == 2 and cut["injected"] == {"type": "HEAT", "cell": 2}
     assert cut["detect_latency_s"] >= 5.0
     e._frame(["CGE", "40", "99000", "TRIP", "0", "0", "0", "HOST_TRIP"])       # the Nano confirms
-    tripped = [x for x in sent(e, "events") if x["event_type"] == "TRIPPED"][-1]
+    tripped = [x for x in faults(e) if x["event_type"] == "TRIPPED"][-1]
     assert (tripped["fault_type"], tripped["cell_id"]) == ("HEAT", 2)
     assert tripped["details"]["cause"] == "AI_CUTOFF" and tripped["details"]["model"] == "classifier"
 
