@@ -61,10 +61,13 @@ class EventRecorder:
         self.n += 1
         ctx = self.col.ctx
         v = self.s.version
+        ts = rfc3339(self.col.utc_of(t))
+        # device_id + occurred_at: required by the gateway fault_event_v1 (schemas/fault_event_v1.schema.json)
         rec: Dict[str, object] = {
-            "schema_version": "fault_event_v1", "run_id": ctx.run_id, "scenario_id": ctx.scenario_id,
+            "schema_version": "fault_event_v1", "device_id": ctx.device_id, "run_id": ctx.run_id,
+            "scenario_id": ctx.scenario_id,
             "event_id": f"{ctx.run_id}-e{self.n:05d}", "event_type": etype, "fault_type": ftype, "cell_id": cell,
-            "timestamp_utc": rfc3339(self.col.utc_of(t)), "t_sim_s": round(max(t, 0.0), 6),
+            "occurred_at": ts, "timestamp_utc": ts, "t_sim_s": round(max(t, 0.0), 6),
             "requested_value": req, "commanded_value": cmd, "applied_value": None, "duration_s": dur,
             "physical_fault_verified": False,
             "evidence": dict(collector="cg_collector", physical_harness_verified=False,

@@ -13,12 +13,19 @@ Modes (control.json "mode", CLI `mode`, or MQTT cellguard/v1/{device}/command)
             demo_recover_s the trip is reset and the next show starts.
 - passive : telemetry only, outputs off
 In every mode the AI models (MLOps residual / classifier / load_esr) judge each sample on the Pi.
-A confirmed anomaly is reported to the server (diag AI_DETECTION + fault_event OBSERVABLE) with
-the ground truth the Pi itself commanded, so the server can score the detector.
-Outside demo mode the AI is diagnostic only. In demo mode it may only make things safer: TRIP turns
-every output off; it never switches anything on or relaxes a firmware limit.
-Models are pulled from MLOps (OTA): production version changed -> download, checksum, test vectors
--> install, keep the previous one, roll back if the model cannot be loaded.
+Every confirmed detection and clearing is published as ai_prediction_v1 on the events topic; a
+confirmed anomaly is also reported as diag AI_DETECTION + fault_event OBSERVABLE with the ground
+truth the Pi itself commanded, so the server can score the detector.
+The AI may only make things safer, never switch anything on or relax a firmware limit:
+- demo mode: the first confirmed detection sends TRIP (AI_CUTOFF -> HOST_TRIP -> recover)
+- collect / fault / hold / discharge / one-shot: a confirmed residual (②) anomaly stops the test
+  (outputs OFF, diag AI_PROTECT_STOP + fault_event TRIPPED cause AI_PROTECT, experiments paused
+  ai_protect_pause_s). The classifier (③) saying "normal" never cancels it. ai_residual_protect=false
+  turns it off. Passive only records.
+Models are pulled from the API gateway (OTA, contract A): /ota/targets -> download, sha256, test
+vectors -> install, keep the previous one, roll back if the model cannot be loaded, report
+/ota/deployments (ota_deployment_v1).
+Pack current comes from an INA219 on I2C (cg_current.py, 10 Hz), paired with each 1 Hz sample.
 
 Design rules
 - The Nano firmware is the safety authority. The Pi never weakens or bypasses it.
@@ -36,7 +43,7 @@ Usage
   cellguard_edge.py status                    # current status (status.json)
   cellguard_edge.py mode collect|fault|demo|passive|hold|discharge
   cellguard_edge.py pause | resume            # passive / back to the mode before pause
-  cellguard_edge.py ota                       # check MLOps for new models now
+  cellguard_edge.py ota                       # check the API gateway for new models now
   cellguard_edge.py ota-install NAME ZIP      # install a model package file (offline)
 """
 from __future__ import annotations
@@ -56,6 +63,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import statistics
 import sys
 import termios
@@ -64,7 +72,7 @@ import time
 import traceback
 from pathlib import Path
 
-VERSION = "3.0.1"
+VERSION = "3.1.0"
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 MODES = ("collect", "fault", "demo", "passive", "hold", "discharge")
@@ -77,7 +85,8 @@ DEFAULT_CONFIG = {
     "mqtt_host": "mqtt.misakachan.moe",
     "mqtt_port": 8883,
     "mqtt_ca": str(HOME / "ca.crt"),
-    "mqtt_secrets": str(HOME / "secrets.env"),
+    "mqtt_secrets": str(HOME / "secrets.env"),   # MQTT_USERNAME, MQTT_PASSWORD, EDGE_TOKEN
+    "mqtt_tls_min": "1.3",            # lowest TLS version; "1.2" is the fallback and the floor (lower is refused)
     "telemetry_every_n": 1,           # publish every Nth CGT (1 = 1 Hz)
     "outbox_max_rows": 1_000_000,     # ~11 days offline at 1 Hz
     "raw_log_days": 30,
@@ -110,12 +119,12 @@ DEFAULT_CONFIG = {
     # demo mode (시연): normal-looking run, one hidden random fault, AI detection -> TRIP
     "demo_fault_kinds": ["heat", "leak", "esr"],
     "demo_fault_weights": {"heat": 1.0, "leak": 1.0, "esr": 1.0},
-    "demo_normal_min_s": 30, "demo_normal_max_s": 90,   # normal operation before the injection
+    "demo_normal_min_s": 10, "demo_normal_max_s": 20,   # normal operation before the injection (short: a show is ~1 min)
     "demo_target_mv": 700,
     "demo_esr_pulses": 5,             # ESR only shows under load: up to this many load pulses
-    "demo_watch_s": 30,               # keep watching after the fault ends (heat keeps rising)
-    "demo_recover_s": 60,             # stay TRIPPED this long (dashboard shows it), then RESET
-    "demo_rest_s": 20,                # pause between shows when nothing was cut
+    "demo_watch_s": 20,               # keep watching after the fault ends (heat keeps rising)
+    "demo_recover_s": 30,             # stay TRIPPED this long (dashboard shows it), then RESET
+    "demo_rest_s": 10,                # pause between shows when nothing was cut
     "demo_cutoff_on": "any",          # any confirmed AI detection cuts | "injected": only the injected fault
     # operator modes/commands from the dashboard
     "hold_target_mv": 700, "hold_top_up_mv": 30, "hold_recheck_s": 15,
@@ -129,11 +138,26 @@ DEFAULT_CONFIG = {
     "clock_sync_wait_s": 180,         # then start anyway (offline venue) with diag CLOCK_UNSYNCED
     "clock_jump_s": 120,              # wall clock moved this far against monotonic -> new run (CLOCK_JUMP)
     "models_dir": str(HOME / "models"),
-    "mlops_url": "https://cellguard.misakachan.moe/edge-api",   # token: EDGE_TOKEN= in secrets.env
+    "gateway_url": "https://cellguard.misakachan.moe/api/v1",  # OTA + calibration; Bearer EDGE_TOKEN (secrets.env)
     "ota_interval_s": 3600, "ota_first_check_s": 30,
     "ai_report_dedup_s": 120,
     "ai_match_grace_s": {"HEAT": 180, "LEAK": 60, "ESR": 30},
+    "ai_predictions": True,           # publish ai_prediction_v1 on every detected / cleared transition
+    # residual (②) protection outside demo mode (contract E)
+    "ai_residual_protect": True,
+    "ai_protect_pause_s": 300,        # experiments stay paused (telemetry only) this long; `resume` clears it
+    "ai_protect_ignore_balance": True,   # a hit on the cell the Pi itself is bleeding to balance does not stop
+    # pack current: INA219 on I2C (contract D, cg_current.py)
+    "ina219_enabled": True, "ina219_bus": 1, "ina219_address": 0x40, "ina219_shunt_ohm": 0.1,
+    "ina219_sign": 1,                 # +1: VIN+ on the charger side (H4_1.2) -> charging reads positive
+    "ina219_period_s": 0.1, "ina219_max_age_s": 0.5,
+    "ina219_avg_reads": 8,            # single 12-bit conversions averaged in software (chip averaging is broken on this board)
+    # ADR-007 5 Hz raw store. Needs a Nano firmware with CGC STREAM / CGM frames (not in Runtime 0.2.0)
+    "raw5hz_enabled": False, "raw5hz_keep_days": 7, "raw5hz_max_rows": 2_000_000,
 }
+PROTECT_SKIP_PHASES = ("starting", "passive", "trip_recovery")
+STAGES = {"residual": "residual", "classifier": "classifier", "load_esr": "load_check"}
+FAULT_TYPES = ("NONE", "ESR", "LEAK", "HEAT", "SENSOR", "UART", "I2C")
 
 STATES = ("BOOT_SAFE", "SELF_TEST", "LOCKED", "READY", "ARMED", "ACTIVE", "TRIPPED")
 TRIPS = {0: "NONE", 1: "PACK_OV", 2: "CELL_OV", 3: "OVER_TEMP", 4: "HEARTBEAT_TIMEOUT",
@@ -301,6 +325,22 @@ class Outbox:
             return (hi - lo + 1 if hi else 0) + len(self.pending)
 
 
+def mqtt_tls_context(cfg: dict):
+    """(SSLContext, effective minimum, note). mqtt_tls_min "1.3" (default) or "1.2"; anything lower or
+    unknown falls back to 1.2 (never below), and 1.3 falls back to 1.2 if this OpenSSL has no TLS 1.3."""
+    want = str(cfg.get("mqtt_tls_min", "1.3")).strip()
+    note = None
+    if want not in ("1.2", "1.3"):
+        note = f"mqtt_tls_min {want!r} not allowed (minimum 1.2): using 1.2"
+        want = "1.2"
+    if want == "1.3" and not getattr(ssl, "HAS_TLSv1_3", False):
+        note = "TLS 1.3 not available in this OpenSSL: using 1.2"
+        want = "1.2"
+    ctx = ssl.create_default_context(cafile=cfg.get("mqtt_ca") or None)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3 if want == "1.3" else ssl.TLSVersion.TLSv1_2
+    return ctx, want, note
+
+
 def read_secrets(path: str) -> dict:
     out = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -333,6 +373,8 @@ class Publisher(threading.Thread):
         self.enabled = True
         self.commands: queue.SimpleQueue = queue.SimpleQueue()   # remote commands for the Edge loop
         self.command_topic = f"cellguard/v1/{cfg['device_id']}/command"
+        self.tls_min = None
+        self.tls_note = None
 
     def run(self) -> None:
         try:
@@ -353,7 +395,17 @@ class Publisher(threading.Thread):
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                              client_id=f"{self.cfg['device_id']}-edge", clean_session=True)
         client.username_pw_set(user, password)
-        client.tls_set(ca_certs=self.cfg["mqtt_ca"])
+        try:
+            ctx, self.tls_min, self.tls_note = mqtt_tls_context(self.cfg)
+        except (OSError, ssl.SSLError) as e:
+            self.last_error = f"TLS setup failed: {e!r}"
+            self.enabled = False
+            log("MQTT disabled: " + self.last_error)
+            return
+        if self.tls_note:
+            self.last_error = self.tls_note
+            log("MQTT TLS: " + self.tls_note)
+        client.tls_set_context(ctx)
         client.max_inflight_messages_set(self.MAX_INFLIGHT)
         client.reconnect_delay_set(2, 60)
 
@@ -597,6 +649,7 @@ class Telemetry:
         self.calibration_id = None
         self.firmware = "unknown"
         self.events = collections.deque(maxlen=200)   # (monotonic, name, cell, req, cmd, reason)
+        self.current = (None, "INA219_UNAVAILABLE")   # (pack_current_a, current_quality) paired with the latest CGT
 
     def filtered(self):
         if len(self.history) < 3:
@@ -618,6 +671,115 @@ class Telemetry:
             if e[1] in names:
                 return e
         return None
+
+
+# --------------------------------------------------------------------------- ADR-007 5 Hz raw store
+class Raw5Hz:
+    """ADR-007: 5 Hz raw samples on the Pi (sqlite data/raw5hz.sqlite3), with a 1 s aggregate table.
+
+    Needs a Nano firmware that streams CGM frames after `CGC,seq,STREAM,1` (Runtime 0.2.0 samples at
+    5 Hz but only sends 1 Hz CGT; see edge/README.md "ADR-007"). Frame:
+        CGM,seq,millis,v1,v2,v3,v4,t1,t2,t3,t4,vq,tq,charge,discharge      (mV, centi-°C, -32768 invalid)
+    The reader thread only appends to a buffer; the main thread writes in tick(). Retention:
+    raw5hz_keep_days and raw5hz_max_rows (oldest rows go first)."""
+
+    FIELDS = 15
+    PRUNE_EVERY_S = 600
+
+    def __init__(self, path: Path, cfg: dict):
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS raw5hz (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, cycle_id TEXT,
+                pi_epoch REAL, nano_ms INTEGER, seq INTEGER, v1 INTEGER, v2 INTEGER, v3 INTEGER, v4 INTEGER,
+                t1 INTEGER, t2 INTEGER, t3 INTEGER, t4 INTEGER, vq INTEGER, tq INTEGER,
+                charge INTEGER, discharge INTEGER);
+            CREATE TABLE IF NOT EXISTS raw5hz_1s (run_id TEXT, cycle_id TEXT, bucket INTEGER, pi_epoch REAL,
+                n INTEGER, v_mean TEXT, v_min TEXT, v_max TEXT, t_mean TEXT, t_min TEXT, t_max TEXT,
+                PRIMARY KEY (run_id, bucket));
+            CREATE INDEX IF NOT EXISTS raw5hz_epoch ON raw5hz (pi_epoch);
+        """)
+        self.keep_s = float(cfg.get("raw5hz_keep_days", 7)) * 86400
+        self.max_rows = int(cfg.get("raw5hz_max_rows", 2_000_000))
+        self.lock = threading.Lock()
+        self.buf: list = []
+        self.agg = None                    # [run_id, cycle_id, bucket, first pi_epoch, [rows]]
+        self.frames = self.bad = self.rows = 0
+        self.last_error = None
+        self.pruned_at = 0.0
+
+    def add(self, run_id, cycle_id, f: list) -> None:
+        """Reader thread: one CGM frame (already CRC-checked)."""
+        try:
+            if len(f) != self.FIELDS:
+                raise ValueError(len(f))
+            vals = [int(x) for x in f[1:]]
+        except ValueError:
+            self.bad += 1
+            return
+        self.frames += 1
+        with self.lock:
+            self.buf.append((run_id, cycle_id, time.time(), *vals))
+
+    def flush(self) -> None:
+        """Main thread: write buffered rows and the finished 1 s buckets."""
+        with self.lock:
+            rows, self.buf = self.buf, []
+        if rows:
+            try:
+                with self.db:
+                    self.db.executemany(
+                        "INSERT INTO raw5hz (run_id, cycle_id, pi_epoch, seq, nano_ms, v1, v2, v3, v4, t1, t2, t3, t4,"
+                        " vq, tq, charge, discharge) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                    for r in rows:
+                        self._aggregate(r)
+                self.rows += len(rows)
+            except sqlite3.Error as e:
+                self.last_error = repr(e)[:200]
+        if time.monotonic() - self.pruned_at > self.PRUNE_EVERY_S:
+            self.pruned_at = time.monotonic()
+            self.prune()
+
+    def _aggregate(self, r) -> None:
+        run_id, cycle_id, epoch, _seq, nano_ms = r[:5]
+        bucket = int(nano_ms) // 1000
+        a = self.agg
+        if a is not None and (a[0], a[2]) != (run_id, bucket):
+            self._write_bucket(a)
+            a = None
+        if a is None:
+            a = self.agg = [run_id, cycle_id, bucket, epoch, []]
+        a[4].append(r[5:13])
+
+    def _write_bucket(self, a) -> None:
+        def stats(cols):
+            out = ([], [], [])
+            for col in cols:
+                ok = [x for x in col if x != INVALID]
+                out[0].append(round(sum(ok) / len(ok), 1) if ok else None)
+                out[1].append(min(ok) if ok else None)
+                out[2].append(max(ok) if ok else None)
+            return [json.dumps(x) for x in out]
+        rows = a[4]
+        v = stats([[row[k] for row in rows] for k in range(4)])
+        t = stats([[row[k] for row in rows] for k in range(4, 8)])
+        self.db.execute("INSERT OR REPLACE INTO raw5hz_1s VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (a[0], a[1], a[2], a[3], len(rows), *v, *t))
+
+    def prune(self) -> None:
+        try:
+            with self.db:
+                cut = time.time() - self.keep_s
+                self.db.execute("DELETE FROM raw5hz WHERE pi_epoch < ?", (cut,))
+                self.db.execute("DELETE FROM raw5hz_1s WHERE pi_epoch < ?", (cut,))
+                hi = self.db.execute("SELECT MAX(id) FROM raw5hz").fetchone()[0]
+                if hi is not None:
+                    self.db.execute("DELETE FROM raw5hz WHERE id <= ?", (hi - self.max_rows,))
+        except sqlite3.Error as e:
+            self.last_error = repr(e)[:200]
+
+    def status(self) -> dict:
+        return {"frames": self.frames, "bad_frames": self.bad, "rows_written": self.rows,
+                "keep_days": self.keep_s / 86400, "max_rows": self.max_rows, "last_error": self.last_error}
 
 
 # --------------------------------------------------------------------------- edge service
@@ -664,6 +826,19 @@ class Edge:
         self.demo = None               # demo mode: {"ep", "hit", "cut"} while the AI cutoff is armed
         self.ai_cutoff = None          # the TRIP the Pi sent on an AI detection (until the trip is reset)
         self.running_mode = None
+        self.protect_hit = None        # a confirmed residual (②) hit waiting for the main thread to stop the test
+        self.protect_last = None
+        self.cg_current = None
+        try:
+            import cg_current
+            self.cg_current = cg_current
+            self.current = cg_current.CurrentSampler(cfg)
+        except ImportError as e:       # cg_current.py not copied: current stays INA219_UNAVAILABLE
+            self.current = None
+            self.notes["current_module_missing"] += 1
+            log(f"pack current disabled: {e}")
+        self.raw5 = Raw5Hz(self.data / "raw5hz.sqlite3", cfg) if cfg.get("raw5hz_enabled") else None
+        self.raw5_supported = None     # None: not tried yet, False: the Nano refused STREAM
         ctl = self._control()
         self._ctl_seen = {"ota_at": ctl.get("ota_at"), "reload_at": ctl.get("reload_at")}
         self.ota_wake = threading.Event()
@@ -685,20 +860,31 @@ class Edge:
             return
         self.cg_ai = cg_ai
         http = None
-        url = (self.cfg.get("mlops_url") or "").strip()
+        url = (self.cfg.get("gateway_url") or "").strip()
         if url:
-            token = None
-            try:
-                token = read_secrets(self.cfg["mqtt_secrets"]).get("EDGE_TOKEN")
-            except OSError:
-                pass
-            http = cg_ai.Http(url, token)
-        self.ota = cg_ai.Ota(Path(self.cfg["models_dir"]), self.cfg["pack_id"], http, self._ota_report)
+            http = cg_ai.Http(url, self._edge_token())
+        self.ota = cg_ai.Ota(Path(self.cfg["models_dir"]), self.cfg["pack_id"], http, self._ota_report,
+                             device_id=self.cfg["device_id"])
         self.ai = cg_ai.AiEngine(self.ota, self.cfg, self._on_ai_event, log=log)
 
-    def _ota_report(self, model, version, status, detail) -> None:
+    def _edge_token(self):
+        """EDGE_TOKEN from mqtt_secrets (then ~/secrets.env). The value is never logged."""
+        for path in (self.cfg.get("mqtt_secrets"), str(Path.home() / "secrets.env")):
+            if not path:
+                continue
+            try:
+                token = read_secrets(path).get("EDGE_TOKEN")
+            except OSError:
+                continue
+            if token:
+                return token
+        self.notes["edge_token_missing"] += 1
+        return None
+
+    def _ota_report(self, model, version, status, detail, **extra) -> None:
         self.diag("OTA_RESULT", f"{model} {version}: {status}", model=model, version=version,
-                  status=status, detail=str(detail)[:500], versions=self.ota.versions())
+                  status=status, detail=str(detail)[:500], versions=self.ota.versions(),
+                  gateway_versions=self.ota.gateway_versions(), **extra)
 
     def _ota_loop(self) -> None:
         first = True
@@ -754,17 +940,22 @@ class Edge:
                   episode_id=(self.episode or {}).get("id"))
         self.ai_events.append({"at": iso(utcnow()), **{k: ev.get(k) for k in
                                ("model", "event", "cell", "fault_type", "match", "version")}})
+        protection = None
         if ev["event"] == "detected":
-            self.diag("AI_DETECTION", f"{ev['model']} {ftype} cell {ev['cell']} ({match})", **ev)
-            ep = self.episode
-            if ep is not None:
-                ep["detections"].append({"t": now, "model": ev["model"], "type": ftype, "cell": ev["cell"],
-                                         "match": match})
             d = self.demo
             if d is not None and d.get("cutoff", True) and d["hit"] is None \
                 and ftype in ("ESR", "LEAK", "HEAT", "ANOMALY") \
                     and match != "balance" and (self.cfg["demo_cutoff_on"] != "injected" or match == "injected"):
                 d["hit"] = dict(ev, t=now)     # the main thread sends TRIP on its next tick
+                protection = "demo_cutoff"
+            elif ev["model"] == "residual":
+                protection = self._protect_request(ev, now)
+            ev["protection"] = protection
+            self.diag("AI_DETECTION", f"{ev['model']} {ftype} cell {ev['cell']} ({match})", **ev)
+            ep = self.episode
+            if ep is not None:
+                ep["detections"].append({"t": now, "model": ev["model"], "type": ftype, "cell": ev["cell"],
+                                         "match": match})
             if ftype in ("ESR", "LEAK", "HEAT"):
                 last = self.reported.get((ftype, ev["cell"]), -1e9)
                 if now - last >= self.cfg["ai_report_dedup_s"]:
@@ -776,6 +967,63 @@ class Edge:
                                                  if k in ev}})
         else:
             self.diag("AI_CLEARED", f"{ev['model']} cell {ev['cell']}", **ev)
+        if self.cfg.get("ai_predictions", True):
+            self.put("events", self.ai_prediction(ev, protection in ("demo_cutoff", "stop")))
+
+    def _protect_request(self, ev: dict, now: float) -> str:
+        """AI thread: a confirmed residual (②) anomaly. Returns what happens: stop | recorded_only | ..."""
+        c = self.cfg
+        if not c.get("ai_residual_protect", True):
+            return "disabled"
+        if self.force_passive or self.phase in PROTECT_SKIP_PHASES or self.running_mode in (None, "passive"):
+            return "recorded_only"             # outputs are already off: passive only records
+        if self.demo is not None:              # demo armed with the cutoff switched off by the operator
+            return "recorded_only"
+        if ev.get("match") == "balance" and c.get("ai_protect_ignore_balance", True):
+            return "ignored_balance"
+        if self.protect_hit is None:
+            self.protect_hit = dict(ev, t=now)  # the main thread stops the test on its next tick
+        return "stop"
+
+    def ai_prediction(self, ev: dict, protection_requested: bool) -> dict:
+        """ai_prediction_v1 (contract B). model_name/model_version are the gateway names."""
+        model = ev["model"]
+        stage = STAGES.get(model, model)
+        now = utcnow()
+        p = self._base("ai_prediction_v1")
+        label = ev.get("fault_type")
+        detected = ev["event"] == "detected"
+        if detected:
+            predicted = label if label in FAULT_TYPES or label == "ANOMALY" else None     # ai_prediction_v1 allows ANOMALY (fault_event_v1 does not)
+        else:
+            predicted = "NONE"
+        thr = ev.get("threshold")
+        if model == "classifier":
+            score = ev.get("prob")
+        elif model == "residual":
+            s = ev.get("score")
+            score = None if s is None or not thr else max(0.0, s) / (max(0.0, s) + thr)
+        else:                                   # load_esr: z-score against its threshold
+            z = ev.get("z")
+            score = None if z is None or not thr else max(0.0, z) / (max(0.0, z) + thr)
+        if score is None:
+            score = 1.0 if detected else 0.0
+        score = round(min(1.0, max(0.0, float(score))), 4)
+        gname = ev.get("gateway_model") or {"classifier": "fault_classifier", "load_esr": "load_classifier"}.get(
+            model, model)
+        p.update(
+            prediction_id=f"{p['run_id']}:ai:{stage}:c{ev.get('cell')}:{label or 'NONE'}:{ev['event']}:"
+                          f"{int(now.timestamp() * 1000)}",
+            predicted_at=iso(now), model_name=gname,
+            model_version=ev.get("gateway_version") or f"{gname}-{ev.get('version') or 'unknown'}",
+            is_anomaly=detected, anomaly_score=score, predicted_fault_type=predicted, fault_label=label,
+            pack_id=self.cfg["pack_id"], cell_id=ev.get("cell") if ev.get("cell") in (1, 2, 3, 4) else None,
+            stage=stage, probability=ev.get("prob"), threshold=thr,
+            scores={k: ev[k] for k in ("score", "score_v", "score_t", "prob", "probs", "z", "z_all") if k in ev},
+            match=ev.get("match"), protection_requested=bool(protection_requested),
+            protection=ev.get("protection"), event=ev["event"], mode=ev.get("mode"),
+            episode_id=ev.get("episode_id"), edge_model_version=ev.get("version"))
+        return p
 
     # -- persistence / ids
     def _load_state(self) -> dict:
@@ -855,7 +1103,8 @@ class Edge:
     def fault_event(self, event_type: str, fault_type: str, cell, details: dict) -> None:
         p = self._base("fault_event_v1")
         p.update(event_id=p["message_id"], occurred_at=iso(utcnow()), event_type=event_type,
-                 fault_type=fault_type, cell_id=cell if cell in (1, 2, 3, 4) else None,
+                 fault_type=fault_type if fault_type in FAULT_TYPES else "NONE",
+                 cell_id=cell if cell in (1, 2, 3, 4) else None,
                  details={"phase": self.phase, "cycle_id": self.cycle_id, **details},
                  firmware_version=self.tel.firmware, hardware_revision=self.cfg["hardware_revision"])
         self.put("events", p)
@@ -891,11 +1140,17 @@ class Edge:
                 self._record_truth("LEAK", [k + 1 for k in range(4) if d["leak"] >> k & 1], now)
             if any(d["heat"]):
                 self._record_truth("HEAT", [k + 1 for k in range(4) if d["heat"][k] > 0], now)
+            current = self.current.reading() if self.current is not None else (None, "INA219_UNAVAILABLE")
+            tel.current = current
             if self.ai is not None:
                 self.ai.feed_sample(self.cg_ai.step_from_cgt(now - self.t0, d["cells"], temps, tq, vqual == "VALID",
-                                                             bool(d["charge"]), bool(d["drain"])), d["ms"])
+                                                             bool(d["charge"]), bool(d["drain"]),
+                                                             current[0] if current[1] == "VALID" else None), d["ms"])
             if self.cgt_n % max(1, int(self.cfg["telemetry_every_n"])) == 0:
-                self._publish_sample(d, cells, temps, tq, vqual)
+                self._publish_sample(d, cells, temps, tq, vqual, current)
+        elif kind == "CGM":
+            if self.raw5 is not None:
+                self.raw5.add(self.run_id, self.cycle_id, f)
         elif kind == "CGS" and len(f) >= 6:
             tel.nano_state, tel.trip, tel.relay = f[3], int(f[4]), f[5] == "1"
         elif kind == "CGE" and len(f) == 8:
@@ -957,7 +1212,29 @@ class Edge:
         if name == "BOOT":
             self.notes["nano_boot"] += 1
 
-    def _publish_sample(self, d, cells, temps, tq, vqual) -> None:
+    @staticmethod
+    def schema_fault(req):
+        """fault_requested in the normalized_sample_v1 shape (type enum, cell_id, active); extra keys kept."""
+        if req is None:
+            return None
+        out = dict(req)
+        if out.get("type") not in FAULT_TYPES:
+            faults = out.get("faults") or []
+            first = faults[0] if faults else {}
+            out["type"] = first.get("type") if first.get("type") in FAULT_TYPES else "NONE"
+            out.setdefault("cell_id", first.get("cell_id"))
+        if out.get("cell_id") not in (1, 2, 3, 4):
+            out["cell_id"] = None
+        out["active"] = bool(out.get("active", False))
+        return out
+
+    def model_ver(self):
+        """telemetry model_ver: {gateway model name: gateway version} of the models the AI runs now."""
+        if self.ai is None:
+            return None
+        return {self.cg_ai.GATEWAY_NAMES[n]: v for n, v in (self.ai.gateway_versions or {}).items() if v} or None
+
+    def _publish_sample(self, d, cells, temps, tq, vqual, current=(None, "INA219_UNAVAILABLE")) -> None:
         cell_v = [None if cells is None else c / 1000.0 for c in (cells or [None] * 4)]
         taps, acc = [], 0.0
         for v in cell_v:
@@ -970,15 +1247,16 @@ class Edge:
             pack_id=self.cfg["pack_id"], scenario_id=f"edge_{self.running_mode or 'passive'}_v3",
             timestamp_utc=iso(utcnow()), t_sim_s=round(time.monotonic() - self.run_start, 3),
             cell_voltage_v=cell_v, cumulative_tap_voltage_v=taps, cell_temperature_c=temps,
-            temperature_quality=tq, pack_current_a=None, current_quality="INA219_UNAVAILABLE",
+            temperature_quality=tq, pack_current_a=current[0], current_quality=current[1],
+            record_status="OK" if cells is not None else "MISSING_TELEMETRY", model_ver=self.model_ver(),
             charge_commanded=bool(d["charge"]), discharge_commanded=bool(d["drain"]),
             pack_relay_commanded=bool(self.tel.relay), armed_commanded=bool(d["armed"]),
             esr_command_mask=d["esr"], leak_command_mask=d["leak"], heater_pwm_command=d["heat"],
             trip_reason=TRIPS.get(d["trip"], str(d["trip"])), trip_code=d["trip"],
             controller_state=self.tel.nano_state, voltage_quality=vqual, voltage_quality_bits=d["vq"],
-            fault_requested=self.fault_req, fault_modeled_applied=None,
+            fault_requested=self.schema_fault(self.fault_req), fault_modeled_applied=None,
             physical_fault_verified=False, physical_harness_verified=False,
-            calibration_id=self.tel.calibration_id, firmware_version=self.tel.firmware,
+            calibration_id=self.tel.calibration_id, firmware_version=self.tel.firmware or "unknown",
             hardware_revision=self.cfg["hardware_revision"], protocol_version="1.0",
             raw_log_ref=f"edge:raw/uart-{utcnow().strftime('%Y%m%d')}.log#CGT{d['seq']}",
             telemetry_seq=d["seq"], nano_millis=d["ms"], phase=self.phase, cycle_id=self.cycle_id,
@@ -1004,6 +1282,8 @@ class Edge:
         self.release_early()
         self.outbox.flush()
         self.raw.flush()
+        if self.raw5 is not None:
+            self.raw5.flush()
         now = time.monotonic()
         if now - getattr(self, "_status_at", 0) > 2:
             self._status_at = now
@@ -1015,6 +1295,8 @@ class Edge:
         d = self.demo
         if d is not None and d["hit"] is not None and d["cut"] is None:
             self._ai_cutoff(d)
+        if self.protect_hit is not None:
+            self._ai_protect()
         if self.tel.trip or self.tel.nano_state == "TRIPPED":
             raise Tripped(self.trip_reason())
         if self.mode() != self.running_mode and self.phase not in ("passive", "trip_recovery"):
@@ -1223,21 +1505,32 @@ class Edge:
         ai = {"disabled": self.ai_disabled} if self.ai is None else {
             **self.ai.status(), "recent_events": list(self.ai_events)[-(3 if brief else 20):]}
         ota = None if self.ota is None else {
-            "versions": self.ota.versions(), "server": None if self.ota.http is None else self.ota.http.base,
+            "versions": self.ota.versions(), "gateway_versions": self.ota.gateway_versions(),
+            "server": None if self.ota.http is None else self.ota.http.base,
             "last_check": iso(dt.datetime.fromtimestamp(self.ota.last_check, dt.timezone.utc))
             if self.ota.last_check else None,
-            "last_result": {k: {"action": r.get("action"), "detail": str(r.get("detail"))[:160]}
-                            for k, r in self.ota.last_result.items()}}
+            "last_result": {k: {key: (str(r.get(key))[:160] if key == "detail" else r.get(key))
+                                for key in ("action", "version", "previous", "detail", "deployment_status",
+                                            "report_http", "report_note") if r.get(key) is not None}
+                            for k, r in self.ota.last_result.items()},
+            "calibration": self.ota.calibration_state or None}
+        cur = getattr(tel, "current", (None, "INA219_UNAVAILABLE"))
         ep = self.episode
         if brief:
             return {"version": VERSION, "mode": self.mode_cached(), "phase": self.phase, "cells_mv": tel.cells,
-                    "temps_c": tel.temps, "episode": None if ep is None else ep["id"],
+                    "temps_c": tel.temps, "current_a": cur[0], "current_quality": cur[1],
+                    "episode": None if ep is None else ep["id"],
                     "ai_models": None if self.ai is None else self.ai.versions, "ota": ota}
         return {
             "updated": iso(utcnow()), "version": VERSION, "mode": self.mode_cached(), "phase": self.phase,
             "running_mode": self.running_mode,
             "episode": None if ep is None else {k: ep[k] for k in ("id", "plan", "applied")},
             "ai": ai, "ota": ota,
+            "current": {"current_a": cur[0], "quality": cur[1],
+                        **({"sampler": self.current.status()} if self.current is not None else {})},
+            "protection": {"residual_protect": bool(self.cfg.get("ai_residual_protect", True)),
+                           "pending": self.protect_hit is not None, "last": self.protect_last},
+            "raw5hz": None if self.raw5 is None else {**self.raw5.status(), "nano_supports": self.raw5_supported},
             "cycle_id": self.cycle_id, "run_id": self.run_id, "nano_state": tel.nano_state,
             "trip": TRIPS.get(tel.trip, tel.trip), "cells_mv": tel.cells, "spread_mv_filtered": tel.spread(),
             "temps_c": tel.temps, "firmware": tel.firmware, "runtime": tel.runtime,
@@ -1246,7 +1539,8 @@ class Edge:
             if self.pause_until > time.monotonic() else None,
             "pause_reason": self.pause_reason if self.pause_until > time.monotonic() else None,
             "mqtt": {"enabled": self.pub.enabled, "connected": self.pub.connected, "sent": self.pub.sent,
-                     "backlog": self.outbox.backlog(), "last_error": self.pub.last_error},
+                     "backlog": self.outbox.backlog(), "last_error": self.pub.last_error,
+                     "tls_min": self.pub.tls_min, "tls_note": self.pub.tls_note},
             "uart": dict(self.nano.counters), "notes": dict(self.notes),
             "charge_no_response_streak": self.charge_noresp,
             "trips_last_hour": sum(1 for t in self.trip_times if time.monotonic() - t < 3600),
@@ -1804,8 +2098,11 @@ class Edge:
                     raise Skip("leak: lowest cell under 300 mV")
             self.spread_guard()
 
-        self.fault_req = {"type": "COMPOUND", "active": True, "purpose": "injection", "episode_id": ep["id"],
-                          "faults": [{"type": FEATURE[f["kind"]][0], "cell_id": f["cell"]} for f in todo]}
+        # normalized_sample_v1 fault_requested needs type in the fault enum and cell_id: the first fault
+        # stands for the episode, compound=True and the whole list stay in the same object
+        faults = [{"type": FEATURE[f["kind"]][0], "cell_id": f["cell"]} for f in todo]
+        self.fault_req = {"type": faults[0]["type"], "cell_id": faults[0]["cell_id"], "active": True,
+                          "compound": True, "purpose": "injection", "episode_id": ep["id"], "faults": faults}
         ends = []                              # [t_end, NAME, cell] of each LEAK/HEAT still on
 
         def stop_due():
@@ -1946,6 +2243,35 @@ class Edge:
             raise Skip("AI cutoff: TRIP not acknowledged")
         raise Tripped("HOST_TRIP")
 
+    def _ai_protect(self) -> None:
+        """Main thread, from tick(): a confirmed residual (②) anomaly outside the demo cutoff -> stop the
+        current test safely (outputs OFF), report the evidence, pause experiments (telemetry continues)."""
+        hit, self.protect_hit = self.protect_hit, None
+        if self.phase in PROTECT_SKIP_PHASES or self.demo is not None:
+            return
+        c = self.cfg
+        phase, mode = self.phase, self.running_mode
+        self.off("ai protect")
+        pause_s = float(c.get("ai_protect_pause_s", 300))
+        now = time.monotonic()
+        self.pause_until = max(self.pause_until, now + pause_s)
+        self.pause_reason = "AI_RESIDUAL_PROTECT"
+        cur = getattr(self.tel, "current", (None, "INA219_UNAVAILABLE"))
+        label = hit.get("fault_type")
+        evidence = {"model": hit.get("model"), "version": hit.get("version"),
+                    "gateway_version": hit.get("gateway_version"), "fault_label": label, "cell": hit.get("cell"),
+                    "scores": {k: hit[k] for k in ("score", "score_v", "score_t") if k in hit},
+                    "threshold": hit.get("threshold"), "match": hit.get("match"),
+                    "stopped_phase": phase, "stopped_mode": mode, "cells_mv": self.tel.cells,
+                    "temps_c": self.tel.temps, "pack_current_a": cur[0], "current_quality": cur[1],
+                    "stop_latency_s": round(now - hit["t"], 2), "pause_s": pause_s}
+        self.protect_last = {"at": iso(utcnow()), **evidence}
+        self.diag("AI_PROTECT_STOP", f"residual {label} cell {hit.get('cell')}: test stopped, outputs off, "
+                  f"experiments paused {pause_s:.0f} s ('resume' clears)", **evidence)
+        self.fault_event("TRIPPED", label if label in FAULT_TYPES else "NONE", hit.get("cell"),
+                         {"cause": "AI_PROTECT", "action": "OFF", "latched": False, **evidence})
+        raise Paused()
+
     def demo_show(self, forced: dict | None = None) -> None:
         """One show: prepare (cool down, session, charge) -> normal operation for a random time ->
         one random fault -> watch. The AI cutoff is armed from normal operation to the end of the watch."""
@@ -1976,9 +2302,9 @@ class Edge:
             self.start_session()
             try:
                 self.charge_to(plan["target_mv"])
-                s = self.tel.spread()
-                if s is not None and s > c["start_spread_max_mv"]:
-                    self.balance("balance_pre")
+                # balance down to balance_target_mv now (balance() does nothing under balance_start_mv), so the
+                # stimulus does not stop for another balance between the normal run and the injection
+                self.balance("balance_pre")
             except Skip as e:
                 self.off()
                 ep["skipped"].append({"step": "prep", "why": str(e)})
@@ -2040,26 +2366,50 @@ class Edge:
         summary = {"index": i, "target_mv": target, "stimulus": kind, "cell": cell, "skipped": []}
         self.off()
         self.start_session()
-        self.observe("baseline", c["baseline_s"])
-        for step, fn in (("charge", lambda: self.charge_to(target)),
-                         ("hold", lambda: self.observe("hold", c["hold_s"])),
-                         ("stimulus", lambda: self.stimulus(kind, cell)),
-                         ("post", lambda: self.observe("post", c["post_s"])),
-                         ("balance", lambda: self.balance("balance_top")),
-                         ("drain", lambda: self.drain_to(c["rest_mv"]))):
-            try:
-                fn()
-            except Skip as e:
-                self.off()
-                summary["skipped"].append({"step": step, "why": str(e)})
-                log(f"skip {step}: {e}")
-        self.off()
-        self.observe("rest", c["rest_s"])
+        self._stream(True)
+        try:
+            self.observe("baseline", c["baseline_s"])
+            for step, fn in (("charge", lambda: self.charge_to(target)),
+                             ("hold", lambda: self.observe("hold", c["hold_s"])),
+                             ("stimulus", lambda: self.stimulus(kind, cell)),
+                             ("post", lambda: self.observe("post", c["post_s"])),
+                             ("balance", lambda: self.balance("balance_top")),
+                             ("drain", lambda: self.drain_to(c["rest_mv"]))):
+                try:
+                    fn()
+                except Skip as e:
+                    self.off()
+                    summary["skipped"].append({"step": step, "why": str(e)})
+                    log(f"skip {step}: {e}")
+            self.off()
+            self.observe("rest", c["rest_s"])
+        finally:
+            self._stream(False)
         summary["end_cells_mv"] = self.tel.cells
         summary["end_spread_mv"] = self.tel.spread()
         self.diag("CYCLE_SUMMARY", f"cycle {i}", **summary)
         self.persist["cycle_index"] = i + 1
         self._save_state()
+
+    def _stream(self, on: bool) -> None:
+        """ADR-007: ask the Nano for 5 Hz CGM frames during a collect cycle (raw5hz_enabled only).
+        A Nano without the STREAM command answers ERR UNKNOWN_CMD: say so once and stop asking."""
+        if self.raw5 is None or self.raw5_supported is False:
+            return
+        try:
+            ok, text = self.nano.command("STREAM", 1 if on else 0, timeout=0.6, tries=2)
+        except LinkError as e:                 # never let the optional stream break a cycle
+            self.notes["raw5hz_stream_fail"] += 1
+            self.raw5.last_error = f"STREAM {int(on)}: {e}"
+            return
+        if ok:
+            self.raw5_supported = True
+        elif "UNKNOWN" in str(text).upper():
+            self.raw5_supported = False
+            self.diag("RAW5HZ_UNSUPPORTED", f"Nano firmware {self.tel.firmware} has no STREAM command: "
+                      "5 Hz raw store stays empty (see ADR-007 firmware change in edge/README.md)", reply=text)
+        else:
+            self.raw5.last_error = f"STREAM {int(on)}: {text}"
 
     # -- recovery
     def handle_trip(self, reason: str) -> None:
@@ -2148,6 +2498,8 @@ class Edge:
             self.release_early()
             self.outbox.flush()
             self.raw.flush()
+            if self.raw5 is not None:
+                self.raw5.flush()
             self.mode()                    # remote commands, OTA / reload requests
             if time.monotonic() - getattr(self, "_status_at", 0) > 2:
                 self._status_at = time.monotonic()
@@ -2192,6 +2544,8 @@ class Edge:
 
     def run(self) -> None:
         self.pub.start()
+        if self.current is not None and self.current.enabled:
+            self.current.start()
         if self.ai is not None:
             self.ai.start()
             threading.Thread(target=self._ota_loop, daemon=True, name="ota").start()
@@ -2202,7 +2556,11 @@ class Edge:
                   cycle_index=self.persist.get("cycle_index", 0),
                   episode_index=self.persist.get("episode_index", 0),
                   ai_models=None if self.ota is None else self.ota.versions(), ai_disabled=self.ai_disabled,
-                  mlops=None if self.ota is None or self.ota.http is None else self.ota.http.base)
+                  gateway=None if self.ota is None or self.ota.http is None else self.ota.http.base,
+                  edge_token=None if self.ota is None or self.ota.http is None else bool(self.ota.http.token),
+                  residual_protect=bool(self.cfg.get("ai_residual_protect", True)),
+                  ina219=None if self.current is None else self.current.enabled,
+                  raw5hz=self.raw5 is not None)
         link_failures = 0
         while True:
             try:

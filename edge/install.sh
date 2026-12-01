@@ -1,7 +1,7 @@
 #!/bin/sh
 # CellGuard edge 설치/갱신 (Pi의 pi 계정에서 실행, sudo 불필요)
-#   필요: python3-paho-mqtt, python3-numpy, pi가 dialout 그룹, loginctl linger=yes (부팅 시 자동 시작)
-#   이 폴더: cellguard_edge.py, cg_ai.py, cellguard-edge.service, (선택) ca.crt, config.json, models/*.zip
+#   필요: python3-paho-mqtt, python3-numpy, python3-smbus2, pi가 dialout·i2c 그룹, loginctl linger=yes (부팅 시 자동 시작)
+#   이 폴더: cellguard_edge.py, cg_ai.py, cg_current.py, cellguard-edge.service, (선택) ca.crt, config.json, models/*.zip
 set -eu
 cd "$(dirname "$0")"
 DEST="$HOME/cellguard-edge"
@@ -11,16 +11,20 @@ mkdir -p "$DEST" "$UNIT_DIR" "$HOME/.local/bin"
 chmod 700 "$DEST"
 install -m 755 cellguard_edge.py "$DEST/"
 install -m 644 cg_ai.py "$DEST/"
+install -m 644 cg_current.py "$DEST/"
 [ -f ca.crt ] && install -m 644 ca.crt "$DEST/"
 [ -f config.json ] && [ ! -f "$DEST/config.json" ] && install -m 644 config.json "$DEST/"
 install -m 644 cellguard-edge.service "$UNIT_DIR/"
 ln -sf "$DEST/cellguard_edge.py" "$HOME/.local/bin/cellguard-edge"
 
 [ -f "$DEST/secrets.env" ] || echo "경고: $DEST/secrets.env 없음 (MQTT_USERNAME=, MQTT_PASSWORD=, EDGE_TOKEN=) - MQTT 전송 꺼짐"
-grep -q '^EDGE_TOKEN=' "$DEST/secrets.env" 2>/dev/null || echo "알림: secrets.env 에 EDGE_TOKEN= 이 없음 - MLOps OTA는 서버가 거절할 수 있음 (오프라인 설치: cellguard-edge ota-install)"
+grep -q '^EDGE_TOKEN=' "$DEST/secrets.env" 2>/dev/null || echo "알림: secrets.env 에 EDGE_TOKEN= 이 없음 - API 게이트웨이 OTA(Bearer)가 401로 거절됨 (오프라인 설치: cellguard-edge ota-install)"
 [ -f "$DEST/ca.crt" ] || echo "경고: $DEST/ca.crt 없음 - TLS 연결 불가"
 python3 -c 'import numpy' 2>/dev/null || echo "경고: numpy 없음 - AI 판정 꺼짐 (sudo apt install python3-numpy)"
+python3 -c 'import smbus2' 2>/dev/null || echo "경고: smbus2 없음 - 팩 전류(INA219) INA219_UNAVAILABLE (sudo apt install python3-smbus2)"
+[ -e /dev/i2c-1 ] || echo "경고: /dev/i2c-1 없음 - I2C 꺼짐 (sudo raspi-config nonint do_i2c 0)"
 id -nG | grep -qw dialout || echo "경고: $(id -un) 가 dialout 그룹이 아님 - /dev/serial0 접근 불가"
+id -nG | grep -qw i2c || echo "경고: $(id -un) 가 i2c 그룹이 아님 - INA219 접근 불가"
 [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || \
   echo "경고: linger 꺼짐 - 부팅 시 자동 시작하려면: sudo loginctl enable-linger $(id -un)"
 
