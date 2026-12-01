@@ -134,7 +134,7 @@ Pi는 MLOps에 직접 묻지 않는다. 모두 `gateway_url`(기본 `https://cel
 
 `cg_current.py`가 I²C(`ina219_bus` 1, 주소 `0x40`)로 10 Hz 측정하고, CGT 1초 샘플에 가장 최근 값을 붙인다.
 
-- **칩 설정**: CONFIG `0x09FF` (bus 16 V, shunt ±80 mV, shunt 12-bit 128회 평균, 연속), CALIBRATION `0x2000`. 10초마다 CONFIG를 확인해 칩이 리셋됐으면 다시 쓴다.
+- **칩 설정**: CONFIG `0x099F` (bus 16 V, shunt ±80 mV, shunt 12-bit 단일 변환, 연속), CALIBRATION `0x2000`. 칩 안 평균(SADC=1xxx)은 이 보드에서 값이 깨져서(2026-12-02 확인) 쓰지 않고, 폴링마다 shunt를 `ina219_avg_reads`(8)번 읽어 소프트웨어로 평균한다. 10초마다 CONFIG를 확인해 칩이 리셋됐으면 다시 쓴다.
 - **값**: `I = shunt_raw × 10 µV / ina219_shunt_ohm × ina219_sign`. 0.1 Ω에서 ±0.8 A까지. 끝(|raw| ≥ 7990)이나 bus OVF면 `OUT_OF_RANGE`(값 null).
 - **부호**: + = 팩 충전. 충전 경로에서 VIN+ = H4_1.2로 가정한다. **하드웨어에서 RAMP 충전 중 `status`의 `current_a`가 양수인지 확인**하고, 음수면 config에 `"ina219_sign": -1`.
 - **품질**: `VALID`, `MISSING`(0.5 s보다 오래됨), `I2C_ERROR`(연속 5번이면 버스를 닫고 다시 엶), `OUT_OF_RANGE`, `INA219_UNAVAILABLE`(꺼짐·smbus2 없음·칩 없음, 10초마다 다시 시도). 전류가 없어도 수집은 계속한다.

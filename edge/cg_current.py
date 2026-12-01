@@ -8,11 +8,14 @@
     CGT 1초 샘플은 가장 최근 측정을 붙인다. 측정이 ina219_max_age_s(0.5 s)보다 오래됐으면
     pack_current_a=null, current_quality=MISSING.
 
-칩 설정 (0x00 CONFIG = 0x09FF)
+칩 설정 (0x00 CONFIG = 0x099F)
     BRNG=0   bus 16 V 범위 (팩은 4셀 × ~1 V)
     PG=01    shunt ±80 mV (/2)  →  0.1 Ω에서 ±0.8 A.  RAMP 충전·DRAIN 방전은 0.3~0.5 A 정도
     BADC=0011 bus 12-bit (532 µs)
-    SADC=1111 shunt 12-bit 128회 평균 (68.1 ms) — 10 Hz 폴링 한 번에 새 평균 하나
+    SADC=0011 shunt 12-bit 단일 변환 (532 µs). 칩 안 평균(SADC=1xxx)은 쓰지 않는다:
+             실제 보드의 칩은 평균 모드에서 shunt 값이 깨진다 (2026-12-02 확인, 무부하에서
+             0x..FF/0x..00 꼴 쓰레기값 20~250 mV. 12-bit 단일 변환은 모든 PG에서 ±20 µV).
+             대신 폴링마다 shunt를 ina219_avg_reads(8)번 ~0.7 ms 간격으로 읽어 소프트웨어로 평균한다.
     MODE=111 shunt+bus 연속 변환
     CALIBRATION (0x05) = trunc(0.04096 / (Current_LSB × R_shunt)), Current_LSB = 5 µV / R_shunt
         → 항상 8192 (0x2000). 0.1 Ω이면 Current_LSB 50 µA, Power_LSB 1 mW.
@@ -37,7 +40,9 @@ import threading
 import time
 
 REG_CONFIG, REG_SHUNT, REG_BUS, REG_POWER, REG_CURRENT, REG_CAL = 0, 1, 2, 3, 4, 5
-CONFIG = 0x09FF
+CONFIG = 0x099F
+AVG_READS = 8
+AVG_GAP_S = 0.0007
 CALIBRATION = 8192
 SHUNT_LSB_V = 10e-6
 SHUNT_FULL_SCALE_RAW = 8000          # ±80 mV with PG=/2
@@ -59,8 +64,11 @@ def parse_address(x) -> int:
 class Ina219:
     """INA219 레지스터 읽기/쓰기. smbus_factory(bus_no) → SMBus 같은 객체 (시험에서 가짜로 바꾼다)."""
 
-    def __init__(self, bus: int, address: int, shunt_ohm: float, smbus_factory=None):
+    def __init__(self, bus: int, address: int, shunt_ohm: float, smbus_factory=None, avg_reads: int = AVG_READS,
+                 sleep=time.sleep):
         self.bus_no, self.address, self.shunt_ohm = int(bus), int(address), float(shunt_ohm)
+        self.avg_reads = max(1, int(avg_reads))
+        self.sleep = sleep
         if self.shunt_ohm <= 0:
             raise ValueError("ina219_shunt_ohm must be > 0")
         self.factory = smbus_factory
@@ -103,11 +111,17 @@ class Ina219:
         return ((msb << 8) | lsb) == CONFIG
 
     def read(self) -> dict:
-        raw = _s16(*self._read(REG_SHUNT))
+        raws = []
+        for k in range(self.avg_reads):
+            if k:
+                self.sleep(AVG_GAP_S)
+            raws.append(_s16(*self._read(REG_SHUNT)))
+        raw = max(raws, key=abs)               # 범위 끝 판정은 가장 큰 값으로
+        mean = sum(raws) / len(raws)
         bmsb, blsb = self._read(REG_BUS)
         bus = (bmsb << 8) | blsb
-        return {"raw_shunt": raw, "shunt_mv": round(raw * SHUNT_LSB_V * 1000, 3),
-                "current_a": raw * SHUNT_LSB_V / self.shunt_ohm,
+        return {"raw_shunt": raw, "shunt_mv": round(mean * SHUNT_LSB_V * 1000, 3),
+                "current_a": mean * SHUNT_LSB_V / self.shunt_ohm,
                 "bus_v": round((bus >> 3) * 0.004, 3), "ovf": bool(bus & 1)}
 
 
@@ -126,7 +140,8 @@ class CurrentSampler(threading.Thread):
         self.setup_error = None
         try:
             self.chip = Ina219(cfg.get("ina219_bus", 1), parse_address(cfg.get("ina219_address", 0x40)),
-                               cfg.get("ina219_shunt_ohm", 0.1), smbus_factory)
+                               cfg.get("ina219_shunt_ohm", 0.1), smbus_factory,
+                               avg_reads=cfg.get("ina219_avg_reads", AVG_READS))
         except (TypeError, ValueError) as e:
             self.setup_error = f"bad ina219 config: {e}"
         self.state = "disabled" if not self.enabled else "init"

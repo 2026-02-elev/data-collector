@@ -313,7 +313,7 @@ def test_ina219_config_calibration_and_sign():
     s = sampler(bus, clock)
     assert s.reading() == (None, "MISSING")                     # nothing measured yet
     s.poll_once()
-    assert (0, [0x09, 0xFF]) in bus.writes and (5, [0x20, 0x00]) in bus.writes
+    assert (0, [0x09, 0x9F]) in bus.writes and (5, [0x20, 0x00]) in bus.writes
     assert s.reading() == (0.385, "VALID")
     clock[0] += 0.6
     assert s.reading() == (None, "MISSING")                     # older than 0.5 s
@@ -416,3 +416,22 @@ def test_default_config():
     assert c["ina219_enabled"] and c["ina219_address"] == 0x40 and c["ina219_shunt_ohm"] == 0.1
     assert c["ai_residual_protect"] and not c["raw5hz_enabled"] and "mlops_url" not in c
     assert ce.VERSION == "3.1.0"
+
+
+def test_ina219_software_average_over_single_conversions():
+    class SeqBus(FakeBus):
+        def __init__(self, seq):
+            super().__init__(shunt=0)
+            self.seq = list(seq)
+
+        def read_i2c_block_data(self, addr, reg, n):
+            if reg == 1:
+                v = self.seq.pop(0) & 0xFFFF
+                return [v >> 8, v & 0xFF]
+            return super().read_i2c_block_data(addr, reg, n)
+
+    bus, clock = SeqBus([100, 300, 200, 200, 100, 300, 200, 200]), [100.0]
+    s = sampler(bus, clock)
+    s.poll_once()
+    assert s.reading() == (0.02, "VALID")                       # mean 200 raw = 2 mV over 0.1 ohm
+    assert s.chip.avg_reads == 8 and not bus.seq

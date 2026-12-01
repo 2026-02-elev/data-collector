@@ -151,6 +151,7 @@ DEFAULT_CONFIG = {
     "ina219_enabled": True, "ina219_bus": 1, "ina219_address": 0x40, "ina219_shunt_ohm": 0.1,
     "ina219_sign": 1,                 # +1: VIN+ on the charger side (H4_1.2) -> charging reads positive
     "ina219_period_s": 0.1, "ina219_max_age_s": 0.5,
+    "ina219_avg_reads": 8,            # single 12-bit conversions averaged in software (chip averaging is broken on this board)
     # ADR-007 5 Hz raw store. Needs a Nano firmware with CGC STREAM / CGM frames (not in Runtime 0.2.0)
     "raw5hz_enabled": False, "raw5hz_keep_days": 7, "raw5hz_max_rows": 2_000_000,
 }
