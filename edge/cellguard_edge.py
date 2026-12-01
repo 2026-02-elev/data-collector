@@ -64,7 +64,7 @@ import time
 import traceback
 from pathlib import Path
 
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 MODES = ("collect", "fault", "demo", "passive", "hold", "discharge")
@@ -110,12 +110,12 @@ DEFAULT_CONFIG = {
     # demo mode (시연): normal-looking run, one hidden random fault, AI detection -> TRIP
     "demo_fault_kinds": ["heat", "leak", "esr"],
     "demo_fault_weights": {"heat": 1.0, "leak": 1.0, "esr": 1.0},
-    "demo_normal_min_s": 30, "demo_normal_max_s": 90,   # normal operation before the injection
+    "demo_normal_min_s": 10, "demo_normal_max_s": 20,   # normal operation before the injection (short: a show is ~1 min)
     "demo_target_mv": 700,
     "demo_esr_pulses": 5,             # ESR only shows under load: up to this many load pulses
-    "demo_watch_s": 30,               # keep watching after the fault ends (heat keeps rising)
-    "demo_recover_s": 60,             # stay TRIPPED this long (dashboard shows it), then RESET
-    "demo_rest_s": 20,                # pause between shows when nothing was cut
+    "demo_watch_s": 20,               # keep watching after the fault ends (heat keeps rising)
+    "demo_recover_s": 30,             # stay TRIPPED this long (dashboard shows it), then RESET
+    "demo_rest_s": 10,                # pause between shows when nothing was cut
     "demo_cutoff_on": "any",          # any confirmed AI detection cuts | "injected": only the injected fault
     # operator modes/commands from the dashboard
     "hold_target_mv": 700, "hold_top_up_mv": 30, "hold_recheck_s": 15,
@@ -1976,9 +1976,9 @@ class Edge:
             self.start_session()
             try:
                 self.charge_to(plan["target_mv"])
-                s = self.tel.spread()
-                if s is not None and s > c["start_spread_max_mv"]:
-                    self.balance("balance_pre")
+                # balance down to balance_target_mv now (balance() does nothing under balance_start_mv), so the
+                # stimulus does not stop for another balance between the normal run and the injection
+                self.balance("balance_pre")
             except Skip as e:
                 self.off()
                 ep["skipped"].append({"step": "prep", "why": str(e)})
