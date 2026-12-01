@@ -993,7 +993,7 @@ class Edge:
         label = ev.get("fault_type")
         detected = ev["event"] == "detected"
         if detected:
-            predicted = label if label in FAULT_TYPES else None     # residual ANOMALY: no enum value -> null
+            predicted = label if label in FAULT_TYPES or label == "ANOMALY" else None     # ai_prediction_v1 allows ANOMALY (fault_event_v1 does not)
         else:
             predicted = "NONE"
         thr = ev.get("threshold")

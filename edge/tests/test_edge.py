@@ -111,7 +111,7 @@ def test_anomaly_is_diagnostic_only(tmp_path):
     assert [d["kind"] for d in sent(e, "diagnostics")] == ["AI_DETECTION"]
     assert faults(e) == []
     pred, = sent(e, "events")                       # the ai_prediction_v1 still goes out, fault type null
-    assert pred["schema_version"] == "ai_prediction_v1" and pred["predicted_fault_type"] is None
+    assert pred["schema_version"] == "ai_prediction_v1" and pred["predicted_fault_type"] == "ANOMALY"
     assert pred["fault_label"] == "ANOMALY" and pred["is_anomaly"] is True
 
 
