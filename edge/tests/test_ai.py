@@ -1,4 +1,4 @@
-"""엣지 AI 시험: OTA 검증·설치·되돌리기, MLOps 테스트 벡터 일치(학습-서빙), 이상 판정 로직.
+"""엣지 AI 시험: 게이트웨이 OTA(계약 A) 검증·설치·되돌리기·배포 보고, MLOps 테스트 벡터 일치(학습-서빙), 이상 판정 로직.
 
 fixtures/*.zip 은 MLOps가 실측 번들(2026-11-07~10, 15세션)로 학습해 만든 OTA 패키지 v1 그대로다.
     python -m pytest edge/tests -q
@@ -17,6 +17,7 @@ import pytest
 EDGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EDGE))
 import cg_ai  # noqa: E402
+import schema_check  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures"
 
@@ -27,24 +28,54 @@ def pkg(name):
 
 
 class FakeHttp:
-    def __init__(self, packages):
-        self.packages = packages          # name -> (version, data, sha)
+    """API 게이트웨이 OTA 경로 흉내 (api-gateway src/routes/otaRoutes.js).
+    packages: 게이트웨이 이름 → (게이트웨이 버전, data, sha). 등록 안 된 이름은 404."""
+
+    def __init__(self, packages, deploy_status=201, calibration=None):
+        self.packages = packages
         self.reports = []
+        self.gets = []
+        self.deploy_status = deploy_status
+        self.calibration = calibration
 
     def get(self, path):
-        parts = path.strip("/").split("/")
-        if parts[0] == "models" and parts[-1] == "production":
-            if parts[1] not in self.packages:
+        self.gets.append(path)
+        route, _, query = path.partition("?")
+        parts = route.strip("/").split("/")
+        if parts[:2] == ["ota", "targets"]:
+            if parts[2] not in self.packages:
+                return 404, {}, b'{"error":"no target"}'
+            cur = dict(q.split("=", 1) for q in query.split("&") if "=" in q).get("current_version")
+            if not cur:
+                return 400, {}, b"{}"
+            ver, data, sha = self.packages[parts[2]]
+            return 200, {}, json.dumps({
+                "model_name": parts[2], "update_available": cur != ver, "current_version": cur,
+                "target_model": {"model_version": ver, "sha256_hex": sha, "size_bytes": len(data),
+                                 "download_url": f"/api/v1/ota/models/{ver}/download",
+                                 "metadata": {"trained_on": "test"}}}).encode()
+        if parts[:2] == ["packs", "pack-01"] and parts[2] == "calibration":
+            if self.calibration is None:
                 return 404, {}, b"{}"
-            return 200, {}, json.dumps({"version": self.packages[parts[1]][0]}).encode()
-        if parts[0] == "models" and parts[-1] == "package":
-            v, data, sha = self.packages[parts[1]]
-            return 200, {"X-Package-SHA256": sha}, data
+            return 200, {}, json.dumps(self.calibration).encode()
+        return 404, {}, b""
+
+    def get_url(self, url):
+        self.gets.append(url)
+        parts = url.strip("/").split("/")
+        assert parts[:4] == ["api", "v1", "ota", "models"] and parts[-1] == "download", url
+        for name, (ver, data, sha) in self.packages.items():
+            if ver == parts[4]:
+                return 200, {"X-Model-Name": name, "X-Model-Version": ver, "X-Model-SHA256": sha}, data
         return 404, {}, b""
 
     def post_json(self, path, body):
         self.reports.append((path, body))
-        return 201
+        return self.deploy_status
+
+
+def gw_packages(version="v1"):
+    return {cg_ai.GATEWAY_NAMES[n]: (f"{cg_ai.GATEWAY_NAMES[n]}-{version}", *pkg(n)) for n in cg_ai.MODEL_NAMES}
 
 
 @pytest.mark.parametrize("name", cg_ai.MODEL_NAMES)
@@ -57,16 +88,97 @@ def test_package_passes_test_vectors(tmp_path, name):
 
 
 def test_ota_pull_apply_then_up_to_date(tmp_path):
-    http = FakeHttp({n: ("v1", *pkg(n)) for n in cg_ai.MODEL_NAMES})
+    http = FakeHttp(gw_packages())
     seen = []
-    ota = cg_ai.Ota(tmp_path, "pack-01", http, lambda *a: seen.append(a))
+    ota = cg_ai.Ota(tmp_path, "pack-01", http, lambda *a, **k: seen.append((a, k)), device_id="pi-test")
     res = ota.check_all()
     assert all(r["action"] == "applied" for r in res.values()), res
     assert ota.versions() == {n: "v1" for n in cg_ai.MODEL_NAMES}
-    assert [b["status"] for p, b in http.reports if p == "/edge/versions"] == ["applied"] * 3
-    assert len(seen) == 3
+    assert ota.gateway_versions() == {"residual": "residual-v1", "fault_classifier": "fault_classifier-v1",
+                                      "load_classifier": "load_classifier-v1"}
+    # 처음엔 설치된 모델이 없어 "{이름}-none"으로 묻는다 (게이트웨이는 current_version이 없으면 400)
+    assert "/ota/targets/fault_classifier?current_version=fault_classifier-none" in http.gets
+    assert "/api/v1/ota/models/fault_classifier-v1/download" in http.gets
+    deps = [b for p, b in http.reports if p == "/ota/deployments"]
+    assert [(b["model_name"], b["model_version"], b["status"], b["previous_version"]) for b in deps] == [
+        ("residual", "residual-v1", "success", None), ("fault_classifier", "fault_classifier-v1", "success", None),
+        ("load_classifier", "load_classifier-v1", "success", None)]
+    for b in deps:
+        schema_check.check(b, "ota_deployment_v1")
+        assert b["device_id"] == "pi-test" and b["error_message"] is None
+    assert len(seen) == 3 and seen[0][1]["report_http"] == 201
     res = ota.check_all()
-    assert all(r["action"] == "none" for r in res.values())
+    assert all(r["action"] == "none" and r["detail"] == "up to date" for r in res.values())
+    assert "/ota/targets/residual?current_version=residual-v1" in http.gets
+
+
+def test_ota_no_target_keeps_current_model(tmp_path):
+    ota = cg_ai.Ota(tmp_path, "pack-01", FakeHttp({}), None)
+    ota.install_file("residual", FIX / "residual-v1.zip")
+    res = ota.check_all()
+    assert res["residual"]["action"] == "none" and "no OTA target" in res["residual"]["detail"]
+    assert ota.versions()["residual"] == "v1"
+
+
+def test_ota_sha_mismatch_reports_failed_and_keeps_model(tmp_path):
+    pk = gw_packages("v1")
+    ota = cg_ai.Ota(tmp_path, "pack-01", FakeHttp(pk), None, device_id="pi")
+    ota.check_all()
+    ver, data, sha = pk["residual"]
+    http = FakeHttp({"residual": ("residual-v9", data, "0" * 64)})
+    ota.http = http
+    res = ota.check("residual")
+    assert res["action"] == "failed" and "checksum" in res["detail"]
+    assert ota.gateway_version_of("residual") == "residual-v1"
+    (path, body), = http.reports
+    assert (body["status"], body["model_version"], body["previous_version"]) == ("failed", "residual-v9", "residual-v1")
+    assert body["error_message"]
+    schema_check.check(body, "ota_deployment_v1")
+
+
+def test_ota_rollback_is_reported(tmp_path, monkeypatch):
+    pk = gw_packages("v1")
+    ota = cg_ai.Ota(tmp_path, "pack-01", FakeHttp(pk), None, device_id="pi")
+    ota.check_all()
+    ver, data, sha = pk["load_classifier"]
+    http = FakeHttp({"load_classifier": ("load_classifier-v2", data, sha)})
+    ota.http = http
+    monkeypatch.setattr(cg_ai.ModelSlot, "runner", lambda self, cal=None: (_ for _ in ()).throw(RuntimeError("x")))
+    res = ota.check("load_esr")
+    assert res["action"] == "rolled_back"
+    assert ota.gateway_version_of("load_esr") == "load_classifier-v1"     # the old one is back
+    body = http.reports[0][1]
+    assert body["status"] == "rolled_back" and body["previous_version"] == "load_classifier-v1"
+    schema_check.check(body, "ota_deployment_v1")
+
+
+def test_ota_gateway_400_is_diag_only(tmp_path):
+    """등록 안 된 버전이면 게이트웨이가 400을 준다: 설치는 그대로, diag(report)에만 남긴다."""
+    seen = []
+    ota = cg_ai.Ota(tmp_path, "pack-01", FakeHttp(gw_packages(), deploy_status=400),
+                    lambda *a, **k: seen.append(k))
+    res = ota.check("classifier")
+    assert res["action"] == "applied" and res["report_http"] == 400 and "diag only" in res["report_note"]
+    assert seen[0]["report_http"] == 400
+
+
+def test_http_bearer_only_to_gateway_origin():
+    h = cg_ai.Http("https://cellguard.example/api/v1", "tok")
+    assert h._headers(h.base + "/ota/targets/residual")["Authorization"] == "Bearer tok"
+    assert h.resolve("/api/v1/ota/models/x/download") == "https://cellguard.example/api/v1/ota/models/x/download"
+    assert "Authorization" not in h._headers("https://elsewhere.example/model.zip")
+    assert "X-Edge-Token" not in h._headers(h.base)
+
+
+def test_calibration_from_gateway(tmp_path):
+    http = FakeHttp({}, calibration={"calibration_id": "cal-7", "calibration": {"cell_gain": [1, 1, 1, 1]}})
+    ota = cg_ai.Ota(tmp_path, "pack-01", http, None)
+    ota.check_all()
+    assert ota.calibration_state["status"] == "updated"
+    assert ota.calibration() == {"cell_gain": [1, 1, 1, 1], "calibration_id": "cal-7"}
+    ota.http = FakeHttp({})                                  # 404 later: the file is kept
+    ota.check_all()
+    assert ota.calibration_state["status"] == "kept" and ota.calibration()["calibration_id"] == "cal-7"
 
 
 def test_corrupt_package_is_rejected_and_current_kept(tmp_path):
