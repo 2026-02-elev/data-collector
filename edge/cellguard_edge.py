@@ -64,7 +64,7 @@ import time
 import traceback
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 MODES = ("collect", "fault", "demo", "passive", "hold", "discharge")
@@ -119,10 +119,15 @@ DEFAULT_CONFIG = {
     "demo_cutoff_on": "any",          # any confirmed AI detection cuts | "injected": only the injected fault
     # operator modes/commands from the dashboard
     "hold_target_mv": 700, "hold_top_up_mv": 30, "hold_recheck_s": 15,
+    "hold_fail_after": 3,             # top-ups in a row that raise nothing -> back off (600 s, doubling to 1 h)
+    "hold_backoff_s": 600, "hold_backoff_max_s": 3600,
     "discharge_target_mv": 400,
     "cmd_min_target_mv": 150, "cmd_max_target_mv": 950,
     # AI + OTA
     "ai_enabled": True,
+    # no RTC: the Pi boots with the last saved time. Wait for NTP before the first run id / timestamp
+    "clock_sync_wait_s": 180,         # then start anyway (offline venue) with diag CLOCK_UNSYNCED
+    "clock_jump_s": 120,              # wall clock moved this far against monotonic -> new run (CLOCK_JUMP)
     "models_dir": str(HOME / "models"),
     "mlops_url": "https://cellguard.misakachan.moe/edge-api",   # token: EDGE_TOKEN= in secrets.env
     "ota_interval_s": 3600, "ota_first_check_s": 30,
@@ -791,7 +796,19 @@ class Edge:
             self.msg_n = 0
         self.run_start = time.monotonic()
         self.run_start_utc = now
+        self.wall_offset = time.time() - time.monotonic()
         log(f"run_id {self.run_id}")
+
+    def _check_clock(self) -> None:
+        """The wall clock stepped (NTP synced late, or set by hand): this run's timestamps no longer
+        line up with its run id, so start a new run and say so."""
+        jump = (time.time() - time.monotonic()) - self.wall_offset
+        if abs(jump) < self.cfg["clock_jump_s"]:
+            return
+        old = self.run_id
+        self._new_run()
+        self.diag("CLOCK_JUMP", f"wall clock moved {jump:+.0f} s: new run (previous {old})",
+                  jump_s=round(jump, 1), previous_run_id=old, synced=clock_synced())
 
     def _msg_id(self) -> str:
         with self.msg_lock:
@@ -992,6 +1009,7 @@ class Edge:
             self._status_at = now
             self._write_status()
             sd_notify("WATCHDOG=1")
+            self._check_clock()
         if now - self.nano.last_rx > 15:
             raise LinkError("no frames from Nano for 15 s")
         d = self.demo
@@ -1124,12 +1142,29 @@ class Edge:
         self.cycle_id = f"{self.run_id}:hold"
         self.start_session()
         self.charge_to(self._param("target_mv", c["hold_target_mv"]))
+        fails, backoffs, wait_s = 0, 0, c["hold_recheck_s"]
         while True:
             self.phase = "hold"
-            self.wait(c["hold_recheck_s"])
+            self.wait(wait_s)
+            wait_s = c["hold_recheck_s"]
             target = self._param("target_mv", c["hold_target_mv"])
-            if max(self.need_cells()) < target - c["hold_top_up_mv"]:
-                self.charge_to(target)
+            before = max(self.need_cells())
+            if before >= target - c["hold_top_up_mv"]:
+                fails = 0
+                continue
+            self.charge_to(target)
+            if max(self.need_cells()) >= before + 10:
+                fails, backoffs = 0, 0
+                continue
+            fails += 1
+            if fails >= c["hold_fail_after"]:
+                # never retry every 15 s for hours (12-01: 470 refused RAMPs while the pack drained)
+                wait_s = min(c["hold_backoff_max_s"], c["hold_backoff_s"] * 2 ** backoffs)
+                backoffs += 1
+                fails = 0
+                self.diag("HOLD_TOPUP_FAILED",
+                          f"{c['hold_fail_after']} top-ups in a row raised nothing: next try in {wait_s} s",
+                          target_mv=target, cells=self.tel.cells, retry_s=wait_s)
 
     def discharge_mode(self) -> None:
         """Drain to a target (never below the firmware floor), then idle with outputs off."""
@@ -1382,8 +1417,21 @@ class Edge:
         if s is None or s > self.cfg["start_spread_max_mv"] + 8:
             raise Skip(f"spread {s} mV too high to move the pack")
 
+    def renew_session(self, what: str, **details) -> None:
+        """Runtime 0.2.0 allows 60 s of MOS-ON per SESSION (RAMP/DRAIN_BOOT_ON_BUDGET_MS) and only a new
+        SESSION resets it - after the firmware's own selftest, temperature and cooldown checks.
+        Long runs (hold, demo) use it up: open a new SESSION instead of retrying a refused command."""
+        self.off("budget")
+        self.diag("SESSION_RENEWED", f"{what} budget of this session used up: new SESSION", **details)
+        self.start_session()
+
+    def budget_exhausted(self, what: str, **details) -> None:
+        self.diag(f"{what.upper()}_BUDGET_EXHAUSTED", f"{what} refused BUDGET even after a new SESSION",
+                  cells=self.tel.cells, **details)
+
     def charge_to(self, target: int) -> None:
         self.phase = "charge"
+        renewed = False
         for _ in range(8):
             f = self.need_cells()
             if max(f) >= target - 15:
@@ -1396,6 +1444,15 @@ class Edge:
             self.arm()
             t0 = time.monotonic()
             ok, text = self.cmd("RAMP", step)
+            if not ok and text == "BUDGET":
+                self.off()
+                if renewed:
+                    self.budget_exhausted("charge", target=step)
+                    return
+                renewed = True
+                self.renew_session("charge", target=step, cells=f)
+                self.phase = "charge"
+                continue
             if not ok:
                 self.off()
                 self.diag("RAMP_REFUSED", text, target=step, cells=f)
@@ -1412,9 +1469,17 @@ class Edge:
                 self.diag("CHARGE_STOPPED", ev[5], target=step, cells=self.tel.cells)
                 if ev[5] in ("CELL_LIMIT", "PACK_LIMIT"):
                     return
+                if ev[5] == "BUDGET":          # the next RAMP would be refused: renew first
+                    if renewed:
+                        self.budget_exhausted("charge", target=step)
+                        return
+                    renewed = True
+                    self.renew_session("charge", target=step, cells=self.tel.cells)
+                    self.phase = "charge"
 
     def drain_to(self, target: int) -> None:
         self.phase = "drain"
+        renewed = False
         for _ in range(4):
             f = self.need_cells()
             if min(f) < self.cfg["drain_min_cell_mv"] or min(f) <= target + 40:
@@ -1423,6 +1488,15 @@ class Edge:
             self.arm()
             t0 = time.monotonic()
             ok, text = self.cmd("DRAIN", target)
+            if not ok and text == "BUDGET":
+                self.off()
+                if renewed:
+                    self.budget_exhausted("drain", target=target)
+                    return
+                renewed = True
+                self.renew_session("drain", target=target, cells=f)
+                self.phase = "drain"
+                continue
             if not ok:
                 self.off()
                 self.diag("DRAIN_REFUSED", text, target=target, cells=f)
@@ -2213,6 +2287,39 @@ class Edge:
 
 
 # --------------------------------------------------------------------------- systemd notify
+def clock_synced():
+    """True/False from systemd-timesyncd (readable without root); None when it cannot be told."""
+    if Path("/run/systemd/timesync/synchronized").exists():   # /run is tmpfs: made by this boot's sync
+        return True
+    import subprocess
+    try:
+        out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"yes": True, "no": False}.get(out)
+
+
+def wait_clock_sync(max_s: float):
+    """The Pi has no RTC and boots with the last saved time (12-01: run id and samples stamped four
+    days in the past). Hold the start until NTP has set the clock, at most max_s (offline venue)."""
+    state = clock_synced()
+    if state is not False:
+        return state
+    log(f"waiting up to {max_s:.0f} s for the clock to sync (no RTC)")
+    end = time.monotonic() + max_s
+    while time.monotonic() < end:
+        sd_notify("EXTEND_TIMEOUT_USEC=20000000")
+        sd_notify("STATUS=waiting for clock sync")
+        time.sleep(2)
+        state = clock_synced()
+        if state is not False:
+            log("clock synced")
+            return state
+    log("clock still not synced: starting anyway")
+    return False
+
+
 def sd_notify(state: str) -> None:
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
@@ -2321,7 +2428,14 @@ def main() -> int:
         if res["action"] == "applied":
             write_control(data, reload_at=time.time())
         return 0 if res["action"] == "applied" else 1
+    t_wait = time.monotonic()
+    synced = wait_clock_sync(float(cfg["clock_sync_wait_s"]))
     edge = Edge(cfg, a.passive)
+    if synced is False:
+        edge.diag("CLOCK_UNSYNCED", f"clock not synced after {cfg['clock_sync_wait_s']} s: timestamps may be "
+                  "off; a later NTP step starts a new run (CLOCK_JUMP)", now=iso(utcnow()))
+    elif time.monotonic() - t_wait > 1:
+        edge.diag("CLOCK_SYNC_WAIT", f"waited {time.monotonic() - t_wait:.0f} s for the clock to sync")
 
     def stop(signum, frame):
         log(f"signal {signum}: outputs off, exiting")

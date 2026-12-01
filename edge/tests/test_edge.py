@@ -453,3 +453,92 @@ def test_esr_injection_stops_pulsing_once_the_ai_caught_it(tmp_path):
     e.demo = {"ep": ep, "hit": None, "cut": None, "cutoff": False}
     e.stimulus("esr", 2, pulses=5)
     assert pulses == [None, 2]                            # reference + one injected pulse, not five
+
+
+# ---- 12-01 fixes: charge budget per SESSION, hold back-off, clock jump
+
+def budget_rig(tmp_path, ramp_replies):
+    """charge_to with the rig stubbed: RAMP answers from ramp_replies, SESSION opens are counted."""
+    e = make_edge(tmp_path)
+    e.nano = FakeNano()
+    e.tel.temps = [25.0] * 4
+    e.tel.cells = [600, 600, 600, 600]
+    replies = list(ramp_replies)
+    sessions = []
+    e.need_cells = lambda: list(e.tel.cells)
+    e.ready_for_power = lambda: None
+    e.arm = lambda: None
+    e.wait = lambda seconds, guard=None, until=None: None
+    e.start_session = lambda: sessions.append(1)
+
+    def cmd(name, *args):
+        e.nano.cmds.append((name, *args))
+        if name == "RAMP":
+            ok, text = replies.pop(0)
+            if ok:
+                e.tel.cells = [args[0]] * 4
+            return ok, text
+        return True, "NONE"
+
+    e.cmd = cmd
+    e.tel.event_since = lambda t0, *names: None
+    return e, sessions
+
+
+def test_charge_budget_renews_the_session_once(tmp_path):
+    e, sessions = budget_rig(tmp_path, [(False, "BUDGET"), (True, "NONE"), (True, "NONE")])
+    e.charge_to(700)
+    kinds = [d["kind"] for d in sent(e, "diagnostics")]
+    assert sessions == [1] and "SESSION_RENEWED" in kinds and "RAMP_REFUSED" not in kinds
+    assert max(e.tel.cells) >= 685
+
+
+def test_charge_budget_after_renewal_stops_with_a_clear_diag(tmp_path):
+    e, sessions = budget_rig(tmp_path, [(False, "BUDGET"), (False, "BUDGET")])
+    e.charge_to(700)
+    kinds = [d["kind"] for d in sent(e, "diagnostics")]
+    assert sessions == [1] and kinds.count("CHARGE_BUDGET_EXHAUSTED") == 1
+
+
+def test_hold_backs_off_when_top_ups_raise_nothing(tmp_path):
+    """12-01: hold retried a refused RAMP every 15 s for 2 h. Now 3 failed top-ups -> HOLD_TOPUP_FAILED
+    and a 600 s wait (then 1200 s ...)."""
+    e = make_edge(tmp_path)
+    e.nano = FakeNano()
+    e.tel.cells = [500] * 4
+    e.start_session = lambda: None
+    e.need_cells = lambda: list(e.tel.cells)
+    e.charge_to = lambda target: None                     # nothing ever rises
+    waits = []
+
+    def wait(seconds, guard=None, until=None):
+        waits.append(seconds)
+        if len(waits) > 8:
+            raise ce.Skip("stop")
+
+    e.wait = wait
+    with pytest.raises(ce.Skip):
+        e.hold_mode()
+    assert waits[:7] == [15, 15, 15, 600, 15, 15, 1200]
+    fails = [d for d in sent(e, "diagnostics") if d["kind"] == "HOLD_TOPUP_FAILED"]
+    assert [d["details"]["retry_s"] for d in fails] == [600, 1200]
+
+
+def test_clock_jump_starts_a_new_run(tmp_path):
+    e = make_edge(tmp_path)
+    old = e.run_id
+    e._check_clock()
+    assert e.run_id == old                                # no jump: same run
+    e.wall_offset -= 4 * 86400                            # booted with a 4-day-old clock, then NTP stepped
+    e._check_clock()
+    assert e.run_id != old
+    jump = [d for d in sent(e, "diagnostics") if d["kind"] == "CLOCK_JUMP"][0]
+    assert jump["run_id"] == e.run_id and jump["details"]["previous_run_id"] == old
+
+
+def test_wait_clock_sync_returns_at_once_when_synced(monkeypatch):
+    monkeypatch.setattr(ce, "clock_synced", lambda: True)
+    t0 = time.monotonic()
+    assert ce.wait_clock_sync(30) is True and time.monotonic() - t0 < 1
+    monkeypatch.setattr(ce, "clock_synced", lambda: None)  # cannot tell (no systemd): do not wait
+    assert ce.wait_clock_sync(30) is None
